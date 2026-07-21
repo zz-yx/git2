@@ -1,0 +1,192 @@
+一、数据库基础说明
+
+ORM框架：SQLAlchemy + Alembic迁移工具
+统一规范：所有表自带 is_delete 软删除、创建/更新时间、主键id；外键关联对应层级，同步给Neo4j图谱使用
+
+二、当前PG已建好5张表
+
+1. alembic_version（迁移工具表，非业务）
+字段 类型 说明 
+version_num varchar(32) 主键，记录迁移脚本版本，控制数据库迭代 
+
+2. users 用户表（图谱User节点数据源）
+字段 类型 约束 说明 
+id int 主键自增 用户唯一ID 
+username varchar 唯一，非空 账号名称 
+password_hash varchar 非空 加密密码，不存明文 
+salt varchar  密码加密盐值 
+role varchar 非空 角色：student学生 / teacher教师 
+avatar varchar  头像图片链接 
+phone varchar 唯一 11位手机号，登录凭证 
+create_time datetime 默认now() 创建时间 
+update_time datetime 自动更新 修改时间 
+is_delete bool 默认false 软删除，true代表已注销 
+
+3. courses 课程主表（图谱Course节点数据源）
+字段 类型 约束 说明 
+id int 主键自增 课程ID 
+name varchar 唯一非空 课程名称 
+intro text  课程简介 
+cover varchar  封面图片地址 
+category varchar  课程分类 
+status varchar 非空 上下架：online上架 / offline下架 
+sort int 默认0 排序权重 
+teacher_id int 外键关联users.id 授课老师id 
+create_time datetime  创建时间 
+update_time datetime  更新时间 
+is_delete bool 默认false 软删除标记 
+
+4. study_records 用户学习记录表（图谱User-[STUDY]->Course关系数据源）
+字段 类型 约束 说明 
+id int 主键 记录id 
+user_id int 外键users.id 学员id 
+course_id int 外键courses.id 学习的课程id 
+progress int 0-100 课程整体学习进度百分比 
+last_time datetime  最后一次打开学习时间 
+create_time datetime  记录生成时间 
+is_delete bool 默认false 作废本条学习记录 
+
+5. sync_logs 同步日志表（PG同步Neo4j专用）
+字段 类型 约束 说明 
+id int 主键 日志编号 
+table_name varchar 非空 同步的表名 users/courses等 
+operate_type varchar 非空 操作add新增/update修改/delete删除 
+data_id int  对应数据主键id 
+sync_status varchar 非空 success成功/fail失败 
+error_msg text  失败报错详情 
+sync_time datetime 默认now() 同步执行时间 
+
+三、待建4张核心分层表（目前库里没有，后续迁移生成，图谱中间层级核心）
+
+6. chapters 章节表（Course-[CONTAIN]->Chapter）
+字段 类型 约束 说明 
+id int 主键 章节id 
+course_id int 外键courses.id 归属课程 
+title varchar 非空 章节标题 
+sort int 非空 章节排序序号 
+create_time datetime  创建时间 
+update_time datetime  更新时间 
+is_delete bool 默认false 软删除 
+
+7. sections 小节表（Chapter-[HAS]->Section）
+字段 类型 约束 说明 
+id int 主键 小节id 
+chapter_id int 外键chapters.id 归属章节 
+content text  小节文字内容 
+video_url varchar  配套视频链接 
+duration int  视频时长（秒） 
+sort int  小节排序 
+is_delete bool  软删除 
+
+8. knowledge_points 知识点表（核心图谱节点 Section-[COVER]->KnowledgePoint）
+字段 类型 约束 说明 
+id int 主键 知识点kp_id 
+section_id int 外键sections.id 归属小节 
+name varchar 非空 知识点名称 
+explain text  知识点释义讲解 
+difficulty varchar  难度 easy/mid/hard 
+tags varchar[] 数组 标签列表 
+is_delete bool  软删除 
+
+9. resources 配套资料表（Section-[ATTACH]->Resource）
+字段 类型 约束 说明 
+id int 主键 资料id 
+section_id int 外键sections.id 绑定小节 
+file_url varchar 非空 文件下载地址 
+file_type varchar  pdf/word/图片等 
+size int  文件大小kb 
+is_delete bool  软删除 
+
+四、额外关联中间表（知识点前置依赖关系，KnowledgePoint-[PRECEDES]->KnowledgePoint）
+
+kp_depend 知识点依赖关联表
+字段 约束 说明 
+id 主键 自增id 
+kp_id 外键knowledge_points.id 当前知识点 
+pre_kp_id 外键knowledge_points.id 前置必修知识点 
+
+五、整体表关联链路（对应Neo4j图谱逻辑）
+
+1. users(教师) → courses
+
+2. courses → chapters → sections → knowledge_points + resources
+
+3. users(学生) → study_records → courses（后期扩展到绑定知识点）
+
+4. knowledge_points ↔ kp_depend ↔ knowledge_points 前置依赖关系
+
+六、开发落地规则
+
+1. 所有删除操作禁止DROP物理删除，统一修改 is_delete=true，同步脚本会清理Neo4j对应节点
+
+2. 每张表主键id作为Neo4j节点唯一标识，同步使用MERGE语句避免重复创建
+
+3. 外键级联：课程删除 → 同步级联标记章节、小节、知识点软删除
+
+4. 全表数据变动（新增/修改/删除）自动写入sync_logs，定时任务读取日志批量同步至图数据库
+
+结合你分工表：张跃翔任务是PostgreSQL表结构 + Neo4j节点关系草案，结合你们课程知识图谱项目背景，这份草案就是整套知识图谱数据建模文档，完整分三部分：
+
+
+一、草案核心定义（Neo4j节点关系草案）
+
+1. 节点（Label）设计（实体）
+
+所有实体对应PG数据表，同步到Neo4j作为独立节点
+
+1. Course 课程节点
+属性：course_id（主键，字符串）、name课程名、intro简介、cover封面、status状态、is_delete软删除标记
+
+2. Chapter 章节节点
+属性：chapter_id、course_id、title、sort排序号
+
+3. Section 小节节点
+属性：section_id、chapter_id、content、video_url、duration时长
+
+4. KnowledgePoint 知识点节点（图谱核心）
+属性：kp_id、name知识点名称、explain释义、difficulty难度、tags标签
+
+5. User 用户节点
+属性：user_id、username、role角色（学生/教师）、avatar
+
+6. Resource 配套资料节点
+属性：res_id、section_id、file_url、file_type、size
+
+2. 关系（Relation）设计（实体关联）
+
+1. Course -[CONTAIN]-> Chapter：课程包含章节
+
+2. Chapter -[HAS]-> Section：章节包含小节
+
+3. Section -[COVER]-> KnowledgePoint：小节覆盖知识点
+
+4. KnowledgePoint -[PRECEDES]-> KnowledgePoint：前置知识点（图谱逻辑依赖，A是B的先修）
+
+5. User -[STUDY]-> KnowledgePoint：用户学习过该知识点
+
+6. Section -[ATTACH]-> Resource：小节附带资料
+
+3. 业务约束规则（草案关键规则，同步逻辑依据）
+
+1. 唯一约束：每个节点ID建立唯一索引，同步时使用MERGE避免重复新建节点
+
+2. 软删除同步：PG表is_delete=true时，Neo4j同步删除对应节点
+
+3. 级联关联删除：课程删除 → 级联删除下属章节、小节、绑定知识点关联关系
+
+4. 知识点双向依赖：PRECEDES单向关系，可反向查询后继知识点
+
+5. 数据同步规则：PG为唯一数据源，Neo4j只读不写；所有节点/关系变更通过后端同步接口批量刷新
+
+二、这份草案的作用
+
+1. 后端开发基准：写PG建表语句、写PG同步Neo4j代码、写图谱查询接口全部按照这份实体关系来
+
+2. 前后端对接基准：前端知识图谱页面渲染、节点拖拽编辑、依赖调整接口都基于这套实体
+
+3. 你现在同步空白的原因：草案文档产出了，但同步代码没有完整落地草案里的MERGE、级联删除、全量实体循环写入逻辑，只搭了连接骨架，没按草案规则执行入库
+
+三、对应进度
+
+ 产出完成：这份节点+关系+约束文档（Day1任务交付）
+  落地未完成：按照草案实现PG批量同步、图谱查询、节点编辑接口（Day9-10待完成）
